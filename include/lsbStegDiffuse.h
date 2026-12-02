@@ -1,0 +1,4 @@
+#ifndef LSBSTEGDIFFUSE_H
+#define LSBSTEGDIFFUSE_H
+
+#endif  // LSBSTEGDIFFUSE_H
