@@ -5,7 +5,32 @@
 #include "image.h"
 #include "utils.h"
 
-void free_image(image* img) {
+typedef struct payload {
+  uint8_t magic[1];
+  // uint8_t flag[1];
+  uint32_t text_size;
+  char* text;
+} payload_t;
+
+void make_payload(payload_t* payload, char* text) {
+  payload->magic[0] = 0xFF;
+  // payload->flag[0] = 0x00;
+
+  payload->text_size = strlen(text) * 8;
+  char* binary_text = (char*)calloc(payload->text_size + 1, sizeof(char));
+  char* binary_text_pointer = binary_text;
+
+  for (int i = 0; i < strlen(text); i++) {
+    for (int j = 7; j >= 0; j--) {
+      *binary_text_pointer++ = (text[i] >> j) & 1;
+    }
+  }
+  *binary_text_pointer = '\0';
+
+  payload->text = binary_text;
+}
+
+void free_image(image_t* img) {
   if (!img->row_pointers) abort();
 
   for (int y = 0; y < img->height; y++) {
@@ -15,7 +40,7 @@ void free_image(image* img) {
   img->row_pointers = NULL;
 }
 
-void copy_image(image* dest, image* src) {
+void copy_image(image_t* dest, image_t* src) {
   if (!src->row_pointers) abort();
 
   dest->width = src->width;
@@ -35,11 +60,11 @@ void copy_image(image* dest, image* src) {
   }
 }
 
-image* read_png_file(char* filename) {
+image_t* read_png_file(char* filename) {
   FILE* fp = fopen(filename, "rb");
-  image* img;
+  image_t* img;
 
-  if (!(img = (image*)malloc(sizeof(image)))) abort();
+  if (!(img = (image_t*)calloc(1, sizeof(image_t)))) abort();
 
   png_structp png =
       png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
@@ -100,7 +125,7 @@ image* read_png_file(char* filename) {
   return img;
 }
 
-void write_png_file(image* img, char* filename) {
+void write_png_file(image_t* img, char* filename) {
   FILE* fp = fopen(filename, "wb");
   if (!fp) abort();
 
@@ -135,11 +160,11 @@ void write_png_file(image* img, char* filename) {
   png_destroy_write_struct(&png, &info);
 }
 
-void extract_bit_planes(image* img, char* filename, int bit) {
+void extract_bit_planes(image_t* img, char* filename, int bit) {
   int mask = 1 << (bit - 1);
   char curr_filename[128] = {0};
   unsigned int size_filename = strlen(filename);
-  image* curr_img = (image*)malloc(sizeof(image));
+  image_t* curr_img = (image_t*)malloc(sizeof(image_t));
 
   for (int color = 0; color < 3; color++) {
     copy_image(curr_img, img);
@@ -180,7 +205,7 @@ void extract_bit_planes(image* img, char* filename, int bit) {
   }
 }
 
-void encrypt_png_file(image* img, char* filename, int bitDepth) {
+void encrypt_png_file(image_t* img, char* filename, int bitDepth, char* pwd) {
   if (bitDepth > 8 || bitDepth < 1) {
     puts("Invalid bit depth size. Must be between 1 and 8.");
     abort();
@@ -237,11 +262,14 @@ void encrypt_png_file(image* img, char* filename, int bitDepth) {
   byte_mask = ~byte_mask;
   printf("byte_mask %d\n", byte_mask);
 
-  int cur_x = 0, cur_y = 0;
-  unsigned int pixel_jump = (img->height >> 1) - 9;
-  for (int cur_binary = 0; cur_binary < binary_size; cur_binary++) {
-    png_bytep row = img->row_pointers[cur_y];
-    png_bytep px = &(row[cur_x * 4]);
+  uint64_t seed = seed_from_password(pwd);
+  uint32_t* order = make_pixel_order(img->width * img->height, seed);
+
+  for (size_t k = 0; k < binary_size; k++) {
+    uint32_t p = order[k];
+    uint32_t y = p / img->width;
+    uint32_t x = p % img->width;
+    png_bytep px = &img->row_pointers[y][x * 4];
 
     for (int color = 0; color < 3; color++) {
       if (!*text_binary_pointer) break;
@@ -252,25 +280,15 @@ void encrypt_png_file(image* img, char* filename, int bitDepth) {
         ++text_binary_pointer;
       }
     }
-    cur_y += pixel_jump;
-    if (cur_y / img->height >= 1) {
-      cur_x += cur_y / img->height;
-      cur_y = cur_y % img->height;
-      if (cur_x / img->width >= 1) {
-        cur_y += cur_x / img->width;
-        cur_x = cur_x % img->width;
-      }
-    }
-    if (cur_x == 0 && cur_y == 0) {
-      cur_y += pixel_jump / 2;
-    }
   }
 
+  free(order);
   free(text);
   free(text_binary);
 }
 
-void decrypt_png_file(image* img, char* outFilename, int bitDepth) {
+void decrypt_png_file(image_t* img, char* outFilename, int bitDepth,
+                      char* pwd) {
   if (bitDepth > 8 || bitDepth < 1) {
     puts("Invalid bit depth size. Must be between 1 and 8.\n");
     abort();
@@ -280,11 +298,14 @@ void decrypt_png_file(image* img, char* outFilename, int bitDepth) {
 
   char* buffer = (char*)malloc(img->height * img->width * 3 * bitDepth);
 
-  int cur_x = 0, cur_y = 0;
-  unsigned int pixel_jump = (img->height >> 1) - 9;
-  for (int i = 0; i < img->width * img->height; i++) {
-    png_bytep row = img->row_pointers[cur_y];
-    png_bytep px = &(row[cur_x * 4]);
+  uint64_t seed = seed_from_password(pwd);
+  uint32_t* order = make_pixel_order(img->width * img->height, seed);
+
+  for (size_t k = 0; k < img->width * img->height; k++) {
+    uint32_t p = order[k];
+    uint32_t y = p / img->width;
+    uint32_t x = p % img->width;
+    png_bytep px = &img->row_pointers[y][x * 4];
 
     for (int color = 0; color < 3; color++) {
       for (int bit = 0; bit < bitDepth; bit++) {
@@ -292,19 +313,8 @@ void decrypt_png_file(image* img, char* outFilename, int bitDepth) {
             (px[color] & (0b1 << (bitDepth - bit - 1))) >> (bitDepth - bit - 1);
       }
     }
-    cur_y += pixel_jump;
-    if (cur_y / img->height >= 1) {
-      cur_x += cur_y / img->height;
-      cur_y = cur_y % img->height;
-      if (cur_x / img->width >= 1) {
-        cur_y += cur_x / img->width;
-        cur_x = cur_x % img->width;
-      }
-    }
-    if (cur_x == 0 && cur_y == 0) {
-      cur_y += pixel_jump / 2;
-    }
   }
+  free(order);
 
   int len = buffer_index;
   unsigned char byte = 0;
