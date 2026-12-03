@@ -238,7 +238,7 @@ void encrypt_png_file(image* img, char* filename, int bitDepth) {
   printf("byte_mask %d\n", byte_mask);
 
   int cur_x = 0, cur_y = 0;
-  unsigned int pixel_jump = 1;
+  unsigned int pixel_jump = (img->height >> 1) - 9;
   for (int cur_binary = 0; cur_binary < binary_size; cur_binary++) {
     png_bytep row = img->row_pointers[cur_y];
     png_bytep px = &(row[cur_x * 4]);
