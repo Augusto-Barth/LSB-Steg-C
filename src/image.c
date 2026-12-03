@@ -38,6 +38,7 @@ void copy_image(image_t* dest, image_t* src) {
 
 image_t* read_png_file(char* filename) {
   FILE* fp = fopen(filename, "rb");
+  if (!fp) return NULL;
   image_t* img;
 
   if (!(img = (image_t*)calloc(1, sizeof(image_t)))) abort();
@@ -214,6 +215,12 @@ static void read_stream_bytes(image_t* img, const uint32_t* order,
     }
     out[n] = byte;
   }
+}
+
+uint64_t image_capacity(const image_t* img, int bitDepth) {
+  uint64_t bits = (uint64_t)img->width * img->height * 3 * bitDepth;
+  uint64_t bytes = bits / 8;
+  return bytes > PAYLOAD_HEADER_SIZE ? bytes - PAYLOAD_HEADER_SIZE : 0;
 }
 
 void encrypt_png_file(image_t* img, char* filename, int bitDepth, char* pwd) {

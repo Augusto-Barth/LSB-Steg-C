@@ -17,6 +17,7 @@ void write_png_file(image_t* img, char* filename);
 void extract_bit_planes(image_t* img, char* filename, int bit);
 void encrypt_png_file(image_t* img, char* filename, int bitDepth, char* pwd);
 void decrypt_png_file(image_t* img, char* outFilename, int bitDepth, char* pwd);
+uint64_t image_capacity(const image_t* img, int bitDepth);
 void free_image(image_t* img);
 void copy_image(image_t* dest, image_t* src);
 
