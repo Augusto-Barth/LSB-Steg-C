@@ -3,32 +3,8 @@
 #include <string.h>
 
 #include "image.h"
+#include "payload.h"
 #include "utils.h"
-
-typedef struct payload {
-  uint8_t magic[1];
-  // uint8_t flag[1];
-  uint32_t text_size;
-  char* text;
-} payload_t;
-
-void make_payload(payload_t* payload, char* text) {
-  payload->magic[0] = 0xFF;
-  // payload->flag[0] = 0x00;
-
-  payload->text_size = strlen(text) * 8;
-  char* binary_text = (char*)calloc(payload->text_size + 1, sizeof(char));
-  char* binary_text_pointer = binary_text;
-
-  for (int i = 0; i < strlen(text); i++) {
-    for (int j = 7; j >= 0; j--) {
-      *binary_text_pointer++ = (text[i] >> j) & 1;
-    }
-  }
-  *binary_text_pointer = '\0';
-
-  payload->text = binary_text;
-}
 
 void free_image(image_t* img) {
   if (!img->row_pointers) abort();
@@ -205,146 +181,110 @@ void extract_bit_planes(image_t* img, char* filename, int bit) {
   }
 }
 
+// The hidden stream is bitDepth bits per color channel (R, G, B), 3 channels
+// per pixel, pixels visited in the order given by `order`. Stream bit `i`
+// lives at group i / bitDepth; within a group the first bit is the MSB of the
+// low bitDepth bits.
+static png_bytep stream_channel(image_t* img, const uint32_t* order,
+                                int bitDepth, uint64_t i, int* shift) {
+  uint64_t group = i / bitDepth;
+  uint32_t p = order[group / 3];
+  *shift = bitDepth - 1 - (int)(i % bitDepth);
+  return &img->row_pointers[p / img->width][(p % img->width) * 4 +
+                                            (group % 3)];
+}
+
+static void write_stream_bit(image_t* img, const uint32_t* order, int bitDepth,
+                             uint64_t i, int bit) {
+  int shift;
+  png_bytep ch = stream_channel(img, order, bitDepth, i, &shift);
+  *ch = (png_byte)((*ch & ~(1 << shift)) | (bit << shift));
+}
+
+static void read_stream_bytes(image_t* img, const uint32_t* order,
+                              int bitDepth, uint64_t first_bit, uint8_t* out,
+                              uint64_t nbytes) {
+  for (uint64_t n = 0; n < nbytes; n++) {
+    uint8_t byte = 0;
+    for (int b = 0; b < 8; b++) {
+      int shift;
+      png_bytep ch =
+          stream_channel(img, order, bitDepth, first_bit + n * 8 + b, &shift);
+      byte = (uint8_t)((byte << 1) | ((*ch >> shift) & 1));
+    }
+    out[n] = byte;
+  }
+}
+
 void encrypt_png_file(image_t* img, char* filename, int bitDepth, char* pwd) {
   if (bitDepth > 8 || bitDepth < 1) {
     puts("Invalid bit depth size. Must be between 1 and 8.");
     abort();
   }
 
-  FILE* fp = fopen(filename, "rb");
-  if (fp == NULL) abort();
-
-  unsigned int text_size = 0;
-  char ch;
-  while (fread(&ch, 1, 1, fp)) {
-    text_size++;
-  }
-  text_size++;
-
-  char* text = (char*)calloc(text_size, sizeof(char));
-  char* text_pointer = text;
-  int text_index = 0;
-  fseek(fp, 0, SEEK_SET);
-
-  while (fread(&text[text_index++], 1, 1, fp)) {
-  }
-  text[text_index] = 0;
-
-  fclose(fp);
-
-  unsigned int binary_size = text_size * 8;
-  if ((binary_size) > img->height * img->width * 3 * bitDepth) {
-    printf("Insuffiecient space on cover image with %d depth\n", bitDepth);
+  payload_t payload;
+  if (payload_load_file(&payload, filename) != 0) {
+    fprintf(stderr, "Could not read %s\n", filename);
     exit(EXIT_FAILURE);
   }
 
-  char* text_binary = (char*)calloc(binary_size, sizeof(char));
-  char* text_binary_pointer = text_binary;
-
-  char buffer[9];
-  text_index = 0;
-
-  while (*text_pointer) {
-    itoa(*text_pointer, buffer, 2);
-    for (int i = 0; i < 8 - strlen(buffer); i++) {
-      text_binary_pointer[text_index++] = '0';
-    }
-    for (int i = 0; i < strlen(buffer); i++) {
-      text_binary_pointer[text_index++] = buffer[i];
-    }
-    ++text_pointer;
+  uint64_t total_bits = payload_total_bits(&payload);
+  uint64_t pixels = (uint64_t)img->width * img->height;
+  if (total_bits > pixels * 3 * bitDepth) {
+    printf("Insufficient space on cover image with %d depth\n", bitDepth);
+    payload_free(&payload);
+    exit(EXIT_FAILURE);
   }
 
-  text_binary_pointer[text_index] = 0;
+  uint32_t* order = make_pixel_order(img->width * img->height,
+                                     seed_from_password(pwd));
+  if (!order) abort();
 
-  png_byte byte_mask = 0b1;
-  for (int i = 0; i < bitDepth - 1; i++) byte_mask = (byte_mask << 1) | 0b1;
-  byte_mask = ~byte_mask;
-  printf("byte_mask %d\n", byte_mask);
-
-  uint64_t seed = seed_from_password(pwd);
-  uint32_t* order = make_pixel_order(img->width * img->height, seed);
-
-  for (size_t k = 0; k < binary_size; k++) {
-    uint32_t p = order[k];
-    uint32_t y = p / img->width;
-    uint32_t x = p % img->width;
-    png_bytep px = &img->row_pointers[y][x * 4];
-
-    for (int color = 0; color < 3; color++) {
-      if (!*text_binary_pointer) break;
-      px[color] &= byte_mask;
-      for (int bit = 0; bit < bitDepth; bit++) {
-        *text_binary_pointer == '1' ? px[color] |= (0b1 << (bitDepth - bit - 1))
-                                    : (px[color] |= 0b0);
-        ++text_binary_pointer;
-      }
-    }
+  for (uint64_t i = 0; i < total_bits; i++) {
+    write_stream_bit(img, order, bitDepth, i, payload_get_bit(&payload, i));
   }
 
   free(order);
-  free(text);
-  free(text_binary);
+  payload_free(&payload);
 }
 
 void decrypt_png_file(image_t* img, char* outFilename, int bitDepth,
                       char* pwd) {
   if (bitDepth > 8 || bitDepth < 1) {
-    puts("Invalid bit depth size. Must be between 1 and 8.\n");
+    puts("Invalid bit depth size. Must be between 1 and 8.");
     abort();
   }
 
-  int buffer_index = 0;
-
-  char* buffer = (char*)malloc(img->height * img->width * 3 * bitDepth);
-
-  uint64_t seed = seed_from_password(pwd);
-  uint32_t* order = make_pixel_order(img->width * img->height, seed);
-
-  for (size_t k = 0; k < img->width * img->height; k++) {
-    uint32_t p = order[k];
-    uint32_t y = p / img->width;
-    uint32_t x = p % img->width;
-    png_bytep px = &img->row_pointers[y][x * 4];
-
-    for (int color = 0; color < 3; color++) {
-      for (int bit = 0; bit < bitDepth; bit++) {
-        buffer[buffer_index++] =
-            (px[color] & (0b1 << (bitDepth - bit - 1))) >> (bitDepth - bit - 1);
-      }
-    }
+  uint64_t capacity = (uint64_t)img->width * img->height * 3 * bitDepth;
+  if (capacity < PAYLOAD_HEADER_SIZE * 8) {
+    fputs("Image too small to hold a payload\n", stderr);
+    exit(EXIT_FAILURE);
   }
+
+  uint32_t* order = make_pixel_order(img->width * img->height,
+                                     seed_from_password(pwd));
+  if (!order) abort();
+
+  uint8_t header[PAYLOAD_HEADER_SIZE];
+  read_stream_bytes(img, order, bitDepth, 0, header, PAYLOAD_HEADER_SIZE);
+
+  payload_t payload;
+  if (payload_parse_header(&payload, header) != 0 ||
+      payload_total_bits(&payload) > capacity) {
+    fputs("No payload found (wrong password, bit depth or image)\n", stderr);
+    free(order);
+    exit(EXIT_FAILURE);
+  }
+
+  if (payload_alloc_data(&payload) != 0) abort();
+  read_stream_bytes(img, order, bitDepth, PAYLOAD_HEADER_SIZE * 8,
+                    payload.data, payload.length);
   free(order);
 
-  int len = buffer_index;
-  unsigned char byte = 0;
-  int bits = 0;
-
-  FILE* fp = fopen(outFilename, "w");
-
-  for (int i = 0; i < len; ++i) {
-    switch (buffer[i]) {
-      case 1:
-        byte |= 1;
-        break;
-
-      case 0:
-        break;
-
-      default:
-        continue;
-    }
-    if (++bits < 8)
-      byte <<= 1;
-    else {
-      fwrite(&byte, 1, 1, fp);
-      bits = 0;
-      byte = 0;
-    }
+  if (payload_write_file(&payload, outFilename) != 0) {
+    fprintf(stderr, "Could not write %s\n", outFilename);
+    payload_free(&payload);
+    exit(EXIT_FAILURE);
   }
-
-  if (bits) fwrite(&byte, 1, 1, fp);
-
-  fclose(fp);
-  free(buffer);
+  payload_free(&payload);
 }

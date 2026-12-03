@@ -12,6 +12,7 @@ find_package(PNG REQUIRED)
 add_executable(lsbStegDiffuse
   src/lsbStegDiffuse.c
   src/image.c
+  src/payload.c
   src/utils.c
 )
 target_include_directories(lsbStegDiffuse PRIVATE include)
